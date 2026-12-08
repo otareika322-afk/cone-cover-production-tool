@@ -111,24 +111,39 @@ export default function TabletView() {
 
   function flash(text) { setMsg(text); setTimeout(() => setMsg(""), 2500); }
 
+  // 端数箱用の混載作業は、ロット欄に「混載」と入力する(ロット進捗の本数には数えない)
+  const MIXED_LOT = "混載";
+
   function usedLotsFor(scheduleId) {
     const set = new Set();
-    dailyLogs.filter(l => l.scheduleId === scheduleId && l.lot).forEach(l => set.add(l.lot));
+    dailyLogs.filter(l => l.scheduleId === scheduleId && l.lot && l.lot !== MIXED_LOT).forEach(l => set.add(l.lot));
     return [...set];
   }
 
-  // ロット候補 = 管理者がスケジュール画面で入力済みのロット(lotInput) + 作業者がこれまで入力したロット
+  // ロット候補 = 管理者がスケジュール画面で入力済みのロット(lotInput) + 作業者がこれまで入力したロット + 混載
   function lotCandidatesFor(s) {
     const fromAdmin = (s.lotInput || "").split("\n").map(x => x.trim()).filter(Boolean);
     const fromWorker = usedLotsFor(s.id);
-    return [...new Set([...fromAdmin, ...fromWorker])];
+    return [...new Set([...fromAdmin, ...fromWorker, MIXED_LOT])];
   }
 
+  // 位置ごとの集計。
+  // 未加工 = 各ロットの最新の残数(プラスの入力)の合計 + 混載で使った分(マイナスの入力)の合計
   function summaryForTask(s) {
     const box = {};
-    s.positions.forEach(p => (box[p] = { remain: null, ng: 0 }));
+    s.positions.forEach(p => (box[p] = { snap: {}, used: 0, hasRemain: false, remain: null, ng: 0 }));
     dailyLogs.filter(l => l.scheduleId === s.id).forEach(l => {
-      if (box[l.pos]) { box[l.pos].remain = l.remain; box[l.pos].ng += l.ng; }
+      const b = box[l.pos];
+      if (!b) return;
+      b.ng += l.ng;
+      if (l.remain === null || l.remain === undefined) return;
+      b.hasRemain = true;
+      if (l.remain < 0) b.used += l.remain;
+      else b.snap[l.lot || ""] = l.remain;
+    });
+    s.positions.forEach(p => {
+      const b = box[p];
+      if (b.hasRemain) b.remain = Object.values(b.snap).reduce((a, v) => a + v, 0) + b.used;
     });
     return box;
   }
@@ -146,6 +161,15 @@ export default function TabletView() {
     const end = form.end || nowTime();
     if (!form.lot) { flash("ロットNo.を入力してください"); return; }
     if (!qty && !ng) { flash("加工個数または不良数を入力してください"); return; }
+
+    // 混載でマイナス入力した結果、その位置の未加工合計が0以下になる場合は入力ミスの可能性があるので確認する
+    if (remain !== null && remain < 0) {
+      const current = summaryForTask(s)[form.pos]?.remain ?? 0;
+      if (current + remain <= 0) {
+        const ok = window.confirm(`位置${form.pos}の未加工合計が ${current} → ${current + remain} になります。\n入力を確認してください。このまま記録しますか？`);
+        if (!ok) return;
+      }
+    }
 
     setBusy(true); setErr("");
     try {
@@ -330,7 +354,7 @@ export default function TabletView() {
                     </div>
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
                       <div><label style={fieldLabel}>加工個数</label><input type="number" inputMode="numeric" style={inputNarrow} value={form.qty || ""} placeholder="0" onChange={e => setForm(f => ({ ...f, qty: e.target.value }))} /></div>
-                      <div><label style={fieldLabel}>未加工(残数・現物カウント)</label><input type="number" inputMode="numeric" style={inputNarrow} value={form.remain || ""} placeholder="0" onChange={e => setForm(f => ({ ...f, remain: e.target.value }))} /></div>
+                      <div><label style={fieldLabel}>未加工(残数・現物カウント／混載で使った分はマイナス)</label><input type="number" style={inputNarrow} value={form.remain || ""} placeholder="0" onChange={e => setForm(f => ({ ...f, remain: e.target.value }))} /></div>
                     </div>
                     <div style={{ marginBottom: 12 }}>
                       <label style={fieldLabel}>不良数・不良内容</label>
