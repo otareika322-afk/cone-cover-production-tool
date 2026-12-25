@@ -172,7 +172,8 @@ export default function App() {
   const [syncing,setSyncing]=useState(false);
   const [syncMsg,setSyncMsg]=useState("");
   const [syncError,setSyncError]=useState("");
-  const [gasLoaded,setGasLoaded]=useState(false);
+  // 読み込み状態: "loading"=読込中 / "ok"=成功 / "error"=失敗。"ok"以外では保存しない（シート全体の上書きによるデータ消失を防ぐ）
+  const [loadState,setLoadState]=useState("loading");
   const [step,setStep]=useState("input");
   const [orderPartNo,setOrderPartNo]=useState("");
   const [orderQty,setOrderQty]=useState("");
@@ -216,28 +217,29 @@ export default function App() {
 
   // GAS読み込み
   const loadFromGAS = useCallback(async () => {
+    setLoadState("loading");
     setSyncing(true); setSyncMsg("スプレッドシートから読み込み中..."); setSyncError("");
     try {
-      const [ms,ws,inv,scheds,hols,arch] = await Promise.all([
-        gasGet("masters"), gasGet("workers"), gasGet("inventory"), gasGet("schedules"), gasGet("holidays"), gasGet("archive")
+      const [ms,ws,inv,scheds,hols,arch,logs] = await Promise.all([
+        gasGet("masters"), gasGet("workers"), gasGet("inventory"), gasGet("schedules"), gasGet("holidays"), gasGet("archive"), gasGet("dailyLogs")
       ]);
       if(ms?.length)    setMasters(ms);
       if(ws?.length)    setWorkers(ws);
       if(inv?.length) { setInventory(inv); setInvNextId(Math.max(...inv.map(r=>r.id))+1); }
-      if(scheds?.length){
-        // 日付文字列をローカルDateオブジェクトに変換
-        const parsed = scheds.map(s=>({...s, dates:(s.dates||[]).map(d=>parseLocalDate(d))}));
-        setSchedules(parsed);
-        setSchedNextId(Math.max(...parsed.map(s=>s.id))+1);
-      }
+      // 日付文字列をローカルDateオブジェクトに変換（0件のときも画面に反映する）
+      setSchedules((scheds||[]).map(s=>({...s, dates:(s.dates||[]).map(d=>parseLocalDate(d))})));
+      // 次のスケジュールIDは、一覧・生産実績・日次作業実績のどこにも使われていない番号にする
+      // （同じIDを使い回すと、前の注文の「完了」が新しい注文に当たり、タブレットに表示されなくなる）
+      const usedIds=[...(scheds||[]).map(s=>s.id),...(arch||[]).map(s=>s.id),...(logs||[]).map(l=>l.scheduleId)]
+        .map(Number).filter(Number.isFinite);
+      setSchedNextId(Math.max(0,...usedIds)+1);
       // 祝日データをグローバル変数に反映
       if(hols?.length) { HOLIDAYS = new Set(hols.map(h=>h.date)); }
-      if(arch?.length) {
-        setArchive(arch.map(s=>({...s, dates:(s.dates||[]).map(d=>parseLocalDate(d))})));
-      }
-      setGasLoaded(true);
+      setArchive((arch||[]).map(s=>({...s, dates:(s.dates||[]).map(d=>parseLocalDate(d))})));
+      setLoadState("ok");
       setSyncMsg("✅ 読み込み完了");
     } catch(e) {
+      setLoadState("error");
       setSyncError("❌ 読み込み失敗: "+e.message);
     } finally {
       setSyncing(false);
@@ -246,6 +248,15 @@ export default function App() {
   },[]);
 
   useEffect(()=>{ loadFromGAS(); },[loadFromGAS]);
+
+  // 読み込みに成功していないときは保存・変更をさせない
+  function canSave() {
+    if(loadState==="ok") return true;
+    setSyncError(loadState==="error"
+      ?"❌ 読み込みに失敗しているため保存できません。「再読込」が成功してから操作してください"
+      :"⏳ 読み込み中です。完了してから操作してください");
+    return false;
+  }
 
   async function syncToGAS(action, payload, label) {
     setSyncing(true); setSyncMsg(label+"を保存中..."); setSyncError("");
@@ -274,6 +285,7 @@ export default function App() {
   const allocData=(orderPartNo&&orderQty)?calcAlloc():null;
 
   async function doCalcSchedule() {
+    if(!canSave()) return;
     if(!pickDate||!orderPartNo) return;
     const m=masters.find(x=>x.id===orderPartNo);
     if(!m) return;
@@ -304,11 +316,13 @@ export default function App() {
   function resetOrder(){setStep("input");setOrderPartNo("");setOrderQty("");setOrderDeadline("");setPickDate("");setManualQty("");}
 
   function updateSchedLot(id,val){
+    if(!canSave()) return;
     const updated=schedules.map(s=>s.id===id?{...s,lotInput:val}:s);
     setSchedules(updated);
     syncToGAS("saveSchedules",updated,"ロットNo.");
   }
   async function updateSchedDate(id, pi, val) {
+    if(!canSave()) return;
     const updated = schedules.map(s => {
       if (s.id !== id) return s;
       const newDates = [...s.dates];
@@ -320,11 +334,13 @@ export default function App() {
   }
 
   async function updateSchedStatus(id,val){
+    if(!canSave()) return;
     const updated=schedules.map(s=>s.id===id?{...s,status:val}:s);
     setSchedules(updated);
     await syncToGAS("saveSchedules",updated,"ステータス");
   }
   async function deleteSched(id){
+    if(!canSave()) return;
     const updated=schedules.filter(s=>s.id!==id);
     setSchedules(updated);
     if(activeSchedId===id) setActiveSchedId(null);
@@ -333,6 +349,7 @@ export default function App() {
 
   // 実績として保存し、スケジュール一覧からは削除する
   async function archiveSched(id){
+    if(!canSave()) return;
     const target=schedules.find(s=>s.id===id);
     if(!target) return;
     const remaining=schedules.filter(s=>s.id!==id);
@@ -369,6 +386,7 @@ export default function App() {
     if(m){const q={};m.positions.forEach(p=>{q[p]="";});setInvQtys(q);}else setInvQtys({});
   }
   async function addInvRecord(){
+    if(!canSave()) return;
     if(!invDate||!invPartNo) return;
     const entries=Object.entries(invQtys).filter(([,v])=>v!==""&&parseInt(v)>0).map(([pos,v])=>({pos,qty:parseInt(v)}));
     if(!entries.length) return;
@@ -380,23 +398,27 @@ export default function App() {
     await syncToGAS("addInventory",rec,"入出庫記録");
   }
   async function delInv(id){
+    if(!canSave()) return;
     setInventory(prev=>prev.filter(r=>r.id!==id));
     await syncToGAS("delInventory",{id},"入出庫削除");
   }
 
   function startEdit(m){setEditingMaster(m.id);setEditBuf(JSON.parse(JSON.stringify(m)));}
   async function saveEdit(){
+    if(!canSave()) return;
     const updated=masters.map(m=>m.id===editBuf.id?editBuf:m);
     setMasters(updated);setEditingMaster(null);setEditBuf(null);
     await syncToGAS("saveMasters",updated,"品番マスタ");
   }
   function startEditWorker(w){setEditingWorker(w.id);setEditWorkerBuf(JSON.parse(JSON.stringify(w)));}
   async function saveEditWorker(){
+    if(!canSave()) return;
     const updated=workers.map(w=>w.id===editWorkerBuf.id?editWorkerBuf:w);
     setWorkers(updated);setEditingWorker(null);setEditWorkerBuf(null);
     await syncToGAS("saveWorkers",updated,"作業者マスタ");
   }
   async function addWorker(){
+    if(!canSave()) return;
     const updated=[...workers,{...newWorker,id:workerNextId}];
     setWorkers(updated);setWorkerNextId(n=>n+1);
     setNewWorker({name:"",workDays:[1,2,3,4],startTime:"10:00",endTime:"15:00",breakMin:50,workMin:250});
@@ -495,9 +517,14 @@ export default function App() {
         </div>
       </div>
 
-      {!gasLoaded&&(
+      {loadState==="loading"&&(
         <div style={{background:"#eef0fb",borderBottom:`1px solid ${LINE}`,padding:"8px 16px",fontSize:12,color:"#3b4256"}}>
           ⏳ スプレッドシートからデータを読み込んでいます...
+        </div>
+      )}
+      {loadState==="error"&&(
+        <div role="alert" style={{background:"#ffebee",borderBottom:"1px solid #f3c9c9",padding:"10px 16px",fontSize:13,color:DANGER,fontWeight:700}}>
+          ⚠️ データを読み込めませんでした。データを守るため、保存と変更を止めています。右上の「再読込」を押してください。
         </div>
       )}
 
